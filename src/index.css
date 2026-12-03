@@ -1,0 +1,14 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html { -webkit-tap-highlight-color: transparent; }
+body { @apply bg-[#f7f8fa] font-sans text-ink-900 antialiased; }
+.prose-note p + p { margin-top: .6rem; }
+.flip { perspective: 1200px; }
+.flip-inner { transition: transform .5s; transform-style: preserve-3d; position: relative; }
+.flip.flipped .flip-inner { transform: rotateY(180deg); }
+.flip-face { backface-visibility: hidden; -webkit-backface-visibility: hidden; }
+.flip-back { transform: rotateY(180deg); position: absolute; inset: 0; }
+@keyframes pulse-ring { 0% { transform: scale(.9); opacity: .7 } 100% { transform: scale(1.5); opacity: 0 } }
+.pulse-ring { animation: pulse-ring 1.6s ease-out infinite; }

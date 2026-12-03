@@ -1,0 +1,124 @@
+rules_version = '2';
+// Uzedex security rules.
+// Roles live in users/{uid}.role; permissions in roles/{role}.permissions (editable in the admin panel),
+// with the built-in defaults below when a role document has not been saved yet.
+// The same permission names are used by src/services/permissions.js and functions/src/common.js.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function meDoc() { return /databases/$(database)/documents/users/$(uid()); }
+    function me() { return get(meDoc()).data; }
+    function myRole() { return signedIn() && exists(meDoc()) ? me().role : 'student'; }
+    function active() { return signedIn() && (!exists(meDoc()) || me().get('status', 'active') != 'blocked'); }
+    function defaultPerms(r) {
+      return {
+        'admin': ['dashboard.view', 'users.view', 'users.create', 'users.edit', 'users.delete', 'staff.manage', 'orgs.manage', 'contracts.manage', 'finance.view', 'finance.refund', 'finance.payouts', 'content.moderate', 'announcements.manage', 'audit.view', 'settings.manage'],
+        'moderator': ['dashboard.view', 'users.view', 'users.edit', 'content.moderate', 'announcements.manage'],
+        'finance': ['dashboard.view', 'finance.view', 'finance.refund', 'finance.payouts', 'contracts.manage', 'orgs.manage'],
+        'support': ['dashboard.view', 'users.view', 'users.edit']
+      }.get(r, []);
+    }
+    function roleDoc(r) { return /databases/$(database)/documents/roles/$(r); }
+    function can(p) {
+      let r = myRole();
+      return active() && (r == 'superadmin'
+        || (exists(roleDoc(r)) ? (get(roleDoc(r)).data.get('staff', false) && p in get(roleDoc(r)).data.permissions) : p in defaultPerms(r)));
+    }
+    function isStaff() { return can('dashboard.view'); }
+    function unchanged(fields) { return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields); }
+
+    // ---------- users registry (top-level doc) ----------
+    match /users/{userId} {
+      allow read: if signedIn() && (userId == uid() || can('users.view'));
+      // self-registration: always a student, never blocked, no granted plan
+      allow create: if (signedIn() && userId == uid() && request.resource.data.role == 'student'
+        && request.resource.data.get('status', 'active') == 'active' && request.resource.data.get('grantedPlan', null) == null)
+        || (can('users.create') && (request.resource.data.role != 'superadmin' || myRole() == 'superadmin'));
+      // own profile fields only; role / status / org / grants are admin-only
+      allow update: if (signedIn() && userId == uid() && unchanged(['role', 'status', 'orgId', 'grantedPlan', 'passwordHash']))
+        || (can('users.edit') && userId != uid()
+            && (unchanged(['role']) || can('staff.manage'))
+            && (request.resource.data.role != 'superadmin' || myRole() == 'superadmin')
+            && (resource.data.role != 'superadmin' || myRole() == 'superadmin'));
+      allow delete: if can('users.delete') && userId != uid() && resource.data.role != 'superadmin';
+
+      // private student data: notes, flashcards, reviews, profile/CV, payments, enrolments, tickets
+      match /{collection}/{docId} {
+        allow read, write: if active() && userId == uid()
+          && collection in ['notes', 'cards', 'reviews', 'profile', 'payments', 'enrollments', 'registrations'];
+        allow read: if can('users.view');
+      }
+    }
+
+    // ---------- roles & permissions ----------
+    match /roles/{roleId} {
+      allow read: if signedIn();
+      allow write: if can('roles.manage') && roleId != 'superadmin';
+    }
+
+    // ---------- platform settings & announcements (public read) ----------
+    match /settings/{id} { allow read: if true; allow write: if can('settings.manage'); }
+    match /announcements/{id} { allow read: if true; allow write: if can('announcements.manage'); }
+
+    // ---------- organisations & contracts ----------
+    match /orgs/{id} { allow read: if signedIn(); allow write: if can('orgs.manage'); }
+    match /contracts/{id} {
+      allow read: if can('contracts.manage') || can('finance.view') || (myRole() == 'hr' && resource.data.orgId == me().orgId);
+      allow write: if can('contracts.manage');
+    }
+
+    // ---------- money ----------
+    // Production: transactions are written by the payment webhook (Admin SDK bypasses rules).
+    // The demo checkout writes the user's own 'paid' row; admins record contract commissions.
+    match /transactions/{id} {
+      allow read: if can('finance.view') || (signedIn() && resource.data.userId == uid());
+      allow create: if (active() && request.resource.data.userId == uid() && request.resource.data.kind in ['pro', 'event', 'lesson'])
+        || can('contracts.manage');
+      allow update: if can('finance.refund') && request.resource.data.status in ['paid', 'refunded'];
+      allow delete: if false;
+    }
+    match /payouts/{id} { allow read: if can('finance.view') || can('finance.payouts'); allow write: if can('finance.payouts'); }
+
+    // ---------- marketplace listings (partners post → moderation) ----------
+    match /{col}/{id} {
+      allow read: if signedIn() && col in ['lessons', 'internships', 'events', 'teams', 'mentors'];
+      allow create: if active() && col in ['lessons', 'internships', 'events', 'teams']
+        && request.resource.data.ownerUid == uid()
+        && (request.resource.data.status == 'pending' || (col == 'teams' && request.resource.data.status == 'approved'));
+      allow update, delete: if (active() && col in ['lessons', 'internships', 'events', 'teams'] && resource.data.ownerUid == uid() && unchanged(['status', 'ownerUid']))
+        || (can('content.moderate') && col in ['lessons', 'internships', 'events', 'teams', 'mentors']);
+      allow create: if can('content.moderate') && col in ['lessons', 'internships', 'events', 'teams', 'mentors'];
+    }
+
+    // ---------- applications routed to HR ----------
+    match /applications/{id} {
+      allow read: if signedIn() && (resource.data.applicantUid == uid() || isStaff()
+        || (myRole() == 'hr' && resource.data.orgId == me().orgId));
+      allow create: if active() && request.resource.data.applicantUid == uid();
+      allow update: if isStaff() || (myRole() == 'hr' && resource.data.orgId == me().orgId && unchanged(['applicantUid', 'score', 'orgId']));
+    }
+
+    // ---------- team group chat & reports ----------
+    match /teams/{teamId}/messages/{msgId} {
+      allow read: if signedIn();
+      allow create: if active() && request.resource.data.uid == uid()
+        && request.resource.data.text is string && request.resource.data.text.size() < 2000;
+      allow delete: if can('content.moderate') || (signedIn() && resource.data.uid == uid());
+    }
+    match /reports/{id} {
+      allow create: if active() && request.resource.data.status == 'open';
+      allow read, update: if can('content.moderate');
+    }
+
+    // ---------- audit log: append-only ----------
+    match /audit/{id} {
+      allow read: if can('audit.view');
+      allow create: if isStaff() && (request.resource.data.actor == request.auth.token.email
+        || (request.resource.data.get('seed', false) == true && can('settings.manage')));   // demo data import
+      allow update, delete: if false;
+    }
+
+    match /usage/{id} { allow read, write: if false; }
+  }
+}
